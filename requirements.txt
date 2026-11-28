@@ -1,0 +1,4 @@
+open3d>=0.16
+numpy
+scipy
+pyyaml

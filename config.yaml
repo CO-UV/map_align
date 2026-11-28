@@ -1,0 +1,96 @@
+# 드론-AMR 점군 정합 파라미터 (register.py)
+# 길이 단위는 모두 m. 작은 실내 공간 + RealSense D435i 기준 시작값이며, 실제 데이터로 조정한다.
+# 각 항목의 의미와 조정 방법은 README.md 의 "실패 판정" / "파라미터 조정" 참고.
+
+preprocess:
+  clean_voxel: 0.01          # 정리용 다운샘플. ICP 마지막 단계에 사용
+  outlier_nb: 20             # statistical outlier removal 이웃 수 (0 = 끔)
+  outlier_std: 2.0
+  voxel: 0.03                # FPFH/RANSAC 용 다운샘플
+  normal_radius_factor: 2.0  # normal 반경 = voxel x 2
+  # [xmin, ymin, zmin, xmax, ymax, zmax], null = 자르지 않음.
+  # 자른 영역은 변환 추정/품질 평가에만 쓰고, 성공 시 최종 병합 지도는 자르기 전 원본 전체로 만든다.
+  crop_source_bbox: null
+  crop_target_bbox: null     # 드론 맵을 CloudCompare 대신 좌표로 자르고 싶을 때
+
+gravity:
+  check: true                # 바닥 평면을 중력 방향 '단서'로 사용 (false 면 auto 는 6dof 만, 수평 보정/바닥 검사 없음)
+  max_floor_tilt_deg: 10.0   # 각 맵의 바닥 법선이 z축과 이 각도 이내면 '단서 있음' -> auto 에서 4dof 를 먼저 시도
+  level_with_floor: true     # 4dof 추정 전에 두 맵을 각자의 바닥 법선으로 수평 보정 (두 맵 사이에 남은 roll/pitch 제거)
+  max_result_tilt_deg: 5.0   # 결과 T 로 옮긴 AMR 바닥 법선과 드론 바닥 법선 사이 각도 상한. 넘으면 '실패' (단서가 있을 때만 검사)
+
+keypoints:
+  method: all                # all (다운샘플된 모든 점) | iss (논문). 시험 데이터에서 all 이 정답 대응을 훨씬 많이 만듦
+  salient_radius: 0.0        # 0 = 자동
+  non_max_radius: 0.0        # 0 = 자동
+  gamma_21: 0.975
+  gamma_32: 0.975
+  min_neighbors: 5
+  min_count: 50              # ISS keypoint 가 이보다 적으면 all 로 대체
+
+features:
+  fpfh_radius: 0.6           # 논문 2.0 m 는 80 m 실외 기준. 시험 데이터에선 0.25 < 0.4 < 0.6 ≈ 0.9 순으로 좋았음
+  fpfh_max_nn: 1000          # 반경 안 이웃 수 상한. 작으면 반경을 키워도 실제 반경이 늘지 않음 (100 이면 약 0.17 m 에서 멈춤)
+  # 반경 안에 이웃이 없어 0 벡터가 된 FPFH 는 매칭에서 자동으로 뺀다
+
+matching:
+  mutual: true               # 양방향 최근접 일치만 사용
+  ratio: 0.0                 # Lowe ratio test (0 = 끔)
+  min_correspondences: 20    # mutual 결과가 이보다 적으면 단방향 매칭으로 다시 함
+
+global:
+  # auto: 두 맵 모두 바닥 단서가 있으면 4dof 를 먼저 하고, 후보가 0개이거나 품질 검증을 통과하지 못하면 6dof 로 재시도.
+  #       바닥 단서가 없으면 처음부터 6dof. 4dof | 6dof 를 직접 지정하면 그 방식만 쓰고 재시도하지 않음.
+  method: auto
+  samples_4dof: 200000       # 4dof RANSAC 에서 뽑는 대응점 쌍 수
+  distance_factor: 1.5       # RANSAC inlier 거리 = voxel x 1.5 (품질 검증의 '지지 대응점' 거리도 같음)
+  ransac_n: 3
+  edge_length_check: 0.9
+  max_iteration: 1000000
+  confidence: 0.999
+  trials: 5                  # 후보 수 (6dof: RANSAC 반복 횟수, 4dof: 상위 가설 수)
+  score_without_floor: true  # (6dof) RANSAC 가설 채점에서 바닥 점 제외. descriptor 계산에는 바닥 포함
+  verify_with_icp: true      # 후보마다 ICP 첫 단계 + 품질 평가를 해서 가장 근거가 강한 후보 선택
+
+refine:
+  # 단계별 ICP. 첫 단계는 기하(point2plane)로 구조물을 맞추고, 이후 색(colored)으로 미세 조정.
+  # 큰 스케일에서 색을 쓰면 반복되는 바닥 타일 무늬에 한 칸 밀려 맞을 수 있음 (README 참고)
+  voxels: [0.05, 0.025, 0.01]
+  max_iters: [50, 30, 20]
+  methods: [point2plane, colored, colored]   # colored (색+기하) | point2plane (기하만)
+  distance_factor: 2.0       # 대응 거리 = 각 단계 voxel x 2
+  lambda_geometric: 0.968    # 1.0 에 가까울수록 기하 위주, 낮출수록 색 비중 증가
+
+# 품질 검증: 결과 T 를 '겹침 구역' 기준으로 평가해 ok / unverified(검증 불가) / failed(실패) 로 판정한다.
+# ok 일 때만 T_target_source.txt 와 병합 PLY 를 발행하고, 아니면 result.json 에 사유를 남기고 종료 코드 3.
+#   - 겹침 구역: 드론 점군을 위에서 본 칸(footprint_cell, 1칸 팽창) 안에 들어온 AMR 점. 드론 맵이 더 넓거나
+#     AMR 이 드론 맵 밖까지 봤어도, 겹침 구역 밖의 점은 평가에서 빠지므로 올바른 정합이 불이익을 받지 않는다.
+#   - 공통 구조물: 바닥 위(structure_min_height) AMR 점 중 common_radius 안에 드론 구조물이 있는 점.
+#     바닥은 x, y, yaw 가 틀려도 겹쳐 보이므로 판정 근거로 쓰지 않는다.
+#   - '검증 불가' = 정렬이 틀렸다는 증거는 아니지만 맞다는 근거가 부족함 (바닥만 겹침, 벽 하나뿐 등). 이것도 성공이 아니다.
+quality:
+  eval_voxel: 0.02                # 품질 평가용 다운샘플 크기 (아래 '점 수' 기준은 이 해상도 기준)
+  eval_distance: 0.05             # 이 거리 안에 상대 점이 있으면 '일치'
+  footprint_cell: 0.10            # 겹침 구역 격자 크기
+  structure_min_height: 0.05      # 바닥면에서 이 높이보다 위 = 구조물
+  common_radius: 0.30             # 공통 구조물 판정 거리
+  yaw_lever_m: 1.0                # yaw 구속도를 m 단위로 환산할 때 쓰는 팔 길이
+  freespace_cell: 0.05            # 드론 height map(위에서 본 칸별 최고 높이) 격자. 주변 3x3 칸의 최고 높이를 씀
+  freespace_tolerance: 0.10       # 드론이 본 최고 높이보다 이만큼 넘게 위에 있는 AMR 구조물 점 = '빈 공간 침범'
+  min_overlap_points: 500         # [검증 불가] 겹침 구역 AMR 점 수가 이보다 적으면
+  min_overlap_fitness: 0.30       # [실패] 겹침 구역 AMR 점 중 eval_distance 안에 드론 점이 있는 비율이 이보다 낮으면
+  min_structure_points: 200       # [검증 불가] 공통 구조물 점 수가 이보다 적으면 (예: 바닥만 겹침)
+  min_structure_agreement: 0.50   # [실패] 공통 구조물 중 eval_distance 안에서 일치하는 비율이 이보다 낮으면
+  min_constraint_points: 100      # [검증 불가] 일치한 구조물이 x, y, yaw 중 가장 약한 방향을 고정하는 유효 점 수가 이보다 적으면 (벽 하나뿐 등)
+  min_directional_agreement: 0.50 # [실패] x, y, yaw 각 방향을 고정하는 구조물 중 일치한 비율의 최솟값이 이보다 낮으면 (한 방향으로 밀림)
+  max_freespace_violation: 0.10   # [실패] 빈 공간 침범률이 이보다 높으면 (드론이 바닥만 본 자리에 AMR 구조물이 놓인 정합)
+  # 가상 데이터 기준: 올바른 정합은 공통 구조물 일치 0.96~0.98, 방향별 0.86~0.96, 침범률 0.000.
+  #                  구조물이 있는 장면에서 40 cm 밀린 오정합은 0.66 / 0.36 / 0.28. 실기기 데이터로 보정 필요 (README 9장)
+  min_inlier_correspondences: 20  # [실패] 결과 T 에서 global.distance_factor x voxel 안에 맞는 FPFH 대응점 수가 이보다 적으면 (--init 은 해당 없음)
+  corr_cell: 0.25                 # 대응점 분포를 셀 격자 크기
+  min_corr_cells: 4               # [검증 불가] 지지 대응점이 퍼진 칸 수가 이보다 적으면 (한곳에 몰림)
+  min_corr_spread_m: 0.10         # [검증 불가] 지지 대응점 분포의 짧은 축 표준편차가 이보다 작으면 (거의 일직선)
+
+output:
+  save_clouds: true          # 성공 시 source_aligned.ply, merged_rgb.ply, merged_label.ply 발행 (false 면 T 만)
+  merge_voxel: 0.0           # 최종 병합 점군 다운샘플 크기 (0 = 입력 해상도 그대로)
